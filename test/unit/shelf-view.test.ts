@@ -171,3 +171,32 @@ describe("shelf view", () => {
     expect(full.books[0]).toHaveProperty("title");
   });
 });
+
+it("only projects visible entries while keeping global privacy totals and the last progress record", () => {
+  const raw = {
+    books: [
+      {
+        secret: 1,
+        get title() {
+          throw new Error("read off-page title");
+        },
+      },
+      { bookId: " b ", secret: 0 },
+    ],
+    bookProgress: [
+      { bookId: "b", progress: 10 },
+      { bookId: "b", progress: 0 },
+    ],
+    albums: [{ albumInfo: { albumId: "a" }, albumInfoExtra: { secret: 0 } }],
+    mp: { id: 1 },
+  };
+  expect(shelfView(raw, { offset: 1, count: 2 })).toMatchObject({
+    publicCount: 2,
+    privateCount: 2,
+    books: [{ bookId: "b", progress: 0 }],
+    albums: [{ albumId: "a" }],
+    nextOffset: 3,
+  });
+  expect(shelfView(raw, { offset: 3 })).toMatchObject({ books: [], albums: [], mp: true, returnedCount: 1 });
+  expect(shelfView(raw, { offset: 4 })).not.toHaveProperty("mp");
+});

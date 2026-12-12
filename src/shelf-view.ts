@@ -1,26 +1,5 @@
-/**
- * A shelf listing a caller can actually read.
- *
- * `/shelf/sync` answers with the app's own sync payload: 48 fields per book, most of them store and
- * DRM plumbing (`maxFreeInfo`, `otherType`, `payType`, `blockSaveImg`, …), plus a parallel
- * `bookProgress` array keyed only by id. Large shelves serialize to hundreds of kilobytes, and
- * because `bookProgress` is emitted before `books`, whatever truncates such a response first keeps
- * the one block with no titles in it — a listing with nothing to list.
- *
- * So the tool projects. Two things beyond dropping fields:
- *
- * * progress is JOINED onto its book rather than left as a separate id-keyed array, which is what
- *   made it useless on its own;
- * * the result is PAGED, because projection alone does not scale on a tool whose whole job is
- *   listing.
- *
- * The full payload stays available on the SDK and through CLI `shelf sync --full`; agent-facing
- * CLI listings use this projection by default.
- */
-
-/** The page size and its ceiling are declared with the rest of `shelf.sync`'s projected parameters
- * in the operation spec, so the advertised schema and the code that enforces them cannot drift.
- * Re-exported here because this module is where callers already look for them. */
+/** Page books, albums and the optional article directory in shelf order.
+ * The SDK and the CLI's --full mode retain the original sync payload. */
 import { DEFAULT_SHELF_COUNT, MAX_SHELF_COUNT } from "./api/operation-spec.js";
 
 export { DEFAULT_SHELF_COUNT, MAX_SHELF_COUNT };
@@ -123,7 +102,7 @@ const bool = (value: unknown): boolean | undefined => {
   return undefined;
 };
 
-const positiveInt = (value: unknown, fallback: number): number => {
+const nonNegativeInt = (value: unknown, fallback: number): number => {
   const parsed = numeric(value);
   return parsed !== undefined && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
 };
@@ -145,7 +124,25 @@ export function shelfView(raw: unknown, options: { count?: unknown; offset?: unk
   const hasMp =
     body.mp !== null && typeof body.mp === "object" && !Array.isArray(body.mp) && Object.keys(body.mp).length > 0;
 
-  const albums: ShelfAlbumView[] = rawAlbums.map(({ albumInfo = {}, albumInfoExtra = {} }) => ({
+  const totalCount = books.length + rawAlbums.length + Number(hasMp);
+  const count = Math.min(Math.max(nonNegativeInt(options.count, DEFAULT_SHELF_COUNT), 1), MAX_SHELF_COUNT);
+  const offset = Math.min(nonNegativeInt(options.offset, 0), totalCount);
+  const end = Math.min(offset + count, totalCount);
+
+  // Privacy totals describe the whole shelf, including entries outside this page.
+  let publicCount = 0;
+  let privateCount = Number(hasMp);
+  const countPrivacy = (secret: unknown) => {
+    const value = bool(secret);
+    if (value === true) privateCount++;
+    if (value === false) publicCount++;
+  };
+  for (const book of books) countPrivacy(book.secret);
+  for (const album of rawAlbums) countPrivacy(album.albumInfoExtra?.secret);
+
+  const pageBooks = books.slice(offset, end);
+  const pageAlbums = rawAlbums.slice(Math.max(0, offset - books.length), Math.max(0, end - books.length));
+  const albums: ShelfAlbumView[] = pageAlbums.map(({ albumInfo = {}, albumInfoExtra = {} }) => ({
     albumId: text(albumInfo.albumId) ?? "",
     ...(text(albumInfo.name) ? { name: text(albumInfo.name) as string } : {}),
     ...(text(albumInfo.authorName) ? { authorName: text(albumInfo.authorName) as string } : {}),
@@ -154,20 +151,13 @@ export function shelfView(raw: unknown, options: { count?: unknown; offset?: unk
     ...(bool(albumInfoExtra.secret) !== undefined ? { secret: bool(albumInfoExtra.secret) as boolean } : {}),
     ...(bool(albumInfoExtra.isTop) !== undefined ? { isTop: bool(albumInfoExtra.isTop) as boolean } : {}),
   }));
-  const publicCount =
-    books.filter((book) => bool(book.secret) === false).length +
-    rawAlbums.filter((album) => bool(album.albumInfoExtra?.secret) === false).length;
-  const privateCount =
-    books.filter((book) => bool(book.secret) === true).length +
-    rawAlbums.filter((album) => bool(album.albumInfoExtra?.secret) === true).length +
-    (hasMp ? 1 : 0);
-  const totalCount = books.length + albums.length + (hasMp ? 1 : 0);
-
-  const progressById = new Map<string, RawProgress>();
-  if (Array.isArray(body.bookProgress)) {
+  // Keep only progress for this page. The last record for each book wins.
+  const progressById = new Map<string, RawProgress | undefined>();
+  for (const book of pageBooks) progressById.set(text(book.bookId) ?? "", undefined);
+  if (pageBooks.length && Array.isArray(body.bookProgress)) {
     for (const entry of body.bookProgress as RawProgress[]) {
       const id = text(entry?.bookId);
-      if (id) progressById.set(id, entry);
+      if (id && progressById.has(id)) progressById.set(id, entry);
     }
   }
 
@@ -194,43 +184,24 @@ export function shelfView(raw: unknown, options: { count?: unknown; offset?: unk
     };
   };
 
-  type ShelfEntry = { kind: "book"; value: ShelfBookView } | { kind: "album"; value: ShelfAlbumView } | { kind: "mp" };
-  const allEntries: ShelfEntry[] = [
-    ...books.map((book): ShelfEntry => ({ kind: "book", value: project(book) })),
-    ...albums.map((album): ShelfEntry => ({ kind: "album", value: album })),
-    ...(hasMp ? ([{ kind: "mp" }] as const) : []),
-  ];
-  const requested = positiveInt(options.count, DEFAULT_SHELF_COUNT);
-  const count = Math.min(Math.max(requested, 1), MAX_SHELF_COUNT);
-  const offset = Math.min(positiveInt(options.offset, 0), allEntries.length);
-  const page = allEntries.slice(offset, offset + count);
-
-  const render = (entries: ShelfEntry[]): ShelfView => {
-    const end = offset + entries.length;
-    const more = end < allEntries.length;
-    const pageBooks = entries.flatMap((entry) => (entry.kind === "book" ? [entry.value] : []));
-    const pageAlbums = entries.flatMap((entry) => (entry.kind === "album" ? [entry.value] : []));
-    const pageHasMp = entries.some((entry) => entry.kind === "mp");
-    return {
-      bookCount: numeric(body.bookCount) ?? books.length,
-      albumCount: albums.length,
-      totalCount,
-      publicCount,
-      privateCount,
-      returnedCount: entries.length,
-      offset,
-      ...(more ? { nextOffset: end } : {}),
-      books: pageBooks,
-      albums: pageAlbums,
-      ...(pageHasMp ? { mp: true as const } : {}),
-      note:
-        entries.length === 0
-          ? `Showing 0 of ${totalCount} shelf entries.`
-          : more
-            ? `Showing ${offset + 1}-${end} of ${totalCount} shelf entries. Call again with offset=${end} for the rest.`
-            : `Showing ${offset + 1}-${end} of ${totalCount} shelf entries.`,
-    };
+  const more = end < totalCount;
+  return {
+    bookCount: numeric(body.bookCount) ?? books.length,
+    albumCount: rawAlbums.length,
+    totalCount,
+    publicCount,
+    privateCount,
+    returnedCount: end - offset,
+    offset,
+    ...(more ? { nextOffset: end } : {}),
+    books: pageBooks.map(project),
+    albums,
+    ...(hasMp && !more && offset < end ? { mp: true as const } : {}),
+    note:
+      offset === end
+        ? `Showing 0 of ${totalCount} shelf entries.`
+        : more
+          ? `Showing ${offset + 1}-${end} of ${totalCount} shelf entries. Call again with offset=${end} for the rest.`
+          : `Showing ${offset + 1}-${end} of ${totalCount} shelf entries.`,
   };
-
-  return render(page);
 }
